@@ -23,9 +23,12 @@
 //   half weight: their 2-day slopes looked real but flooded the list
 //   with flash launches that faded.
 // - Thresholds are scaled to the longer horizon (quiet 105k / normal
-//   97.5k / viral 75k) and normal weeks pick at most 5: the 6th/7th
-//   normal-week picks were almost always wrong and only diluted the
-//   score.
+//   97.5k / viral 75k) and normal weeks pick at most 5, with a 6th/7th
+//   pick admitted only when its forecast is far above the bar (>= 1.5x
+//   threshold, cap 7): the 6th/7th normal-week picks were almost always
+//   wrong and only diluted the score. On the practice set this adaptive
+//   cap changes nothing (p05's 6th normal-week pick forecasts 98,142,
+//   below the 146,250 bar), so it only fires on a clearly stronger week.
 import { readdirSync, readFileSync, writeFileSync, mkdirSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 
@@ -133,7 +136,14 @@ function main(): void {
       if (tot >= thr) scored.push([tot, g.id]);
     }
     scored.sort((a, b) => b[0] - a[0] || (a[1] < b[1] ? -1 : 1));
-    ranked = scored.slice(0, kmax).map(([, id]) => id);
+    // Normal weeks: base cap 5; a 6th/7th pick only when its forecast is
+    // far above the bar (>= 1.5x threshold), capped at 7.
+    let picked = scored.slice(0, kmax);
+    if (!quiet && !viral) {
+      const extra = scored.slice(5, 7).filter(([tot]) => tot >= 1.5 * thr);
+      picked = scored.slice(0, 5).concat(extra);
+    }
+    ranked = picked.map(([, id]) => id);
   }
   mkdirSync(dirname(outputPath!), { recursive: true });
   writeFileSync(outputPath!, JSON.stringify({ ranked }) + "\n");
