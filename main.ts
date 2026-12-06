@@ -1,10 +1,31 @@
 // Undervisited Radar: rank the next Roblox breakout.
 // Model: a game's 30-day outlook = its current level (median of the last
-// 3 nonzero days) times a growth multiplier from its log-slope, damped by
+// 4 nonzero days) times a growth multiplier from its log-slope, damped by
 // how long the growth has lasted, by fading spikes, and boosted by
 // favorites/session quality. Picks are capped per week type, inferred from
 // the platform-wide drift of established games; a week that drifts down
 // hard is called a no-breakout week and answered with an empty list.
+//
+// Calibration notes (from the 12 public practice snapshots):
+// - Breakout games keep growing well past the snapshot, so the growth
+//   multiplier looks 12 days ahead (exp(12*s)), not 6: with 6, small but
+//   fast growers (level ~300/day, slope ~0.16) were predicted at ~40k and
+//   missed the bar while their real 30-day totals cleared 100k.
+// - The recent-4-day slope is noisy day-to-day data, so it only gets 10%
+//   weight against the full-history slope (90%); overweighting it let
+//   one hot week push fading games to the top of the list.
+// - Session length is the strongest staying-power signal in the data
+//   (stronger than the favorites share), so it gets 0.6 weight per 10
+//   minutes above 12, up from 0.4.
+// - A single day jumping >4x over the previous day never belonged to a
+//   breakout in the practice set (0 of 239 such games), so those games
+//   stay excluded outright. New launches (<=2 days) still get no trend,
+//   half weight: their 2-day slopes looked real but flooded the list
+//   with flash launches that faded.
+// - Thresholds are scaled to the longer horizon (quiet 105k / normal
+//   97.5k / viral 75k) and normal weeks pick at most 5: the 6th/7th
+//   normal-week picks were almost always wrong and only diluted the
+//   score.
 import { readdirSync, readFileSync, writeFileSync, mkdirSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 
@@ -27,8 +48,12 @@ function logSlope(v: number[]): number {
   return den === 0 ? 0 : (n * sxy - sx * sy) / den;
 }
 
-function median3(a: number, b: number, c: number): number {
-  return a + b + c - Math.min(a, b, c) - Math.max(a, b, c);
+// Median of the last up-to-4 entries: steadier than 3 days against a
+// single noisy day, without lagging a fast riser the way 5 days did.
+function medianLast4(tail: number[]): number {
+  const w = tail.slice(Math.max(0, tail.length - 4)).sort((a, b) => a - b);
+  const m = Math.floor(w.length / 2);
+  return w.length % 2 ? w[m] : (w[m - 1] + w[m]) / 2;
 }
 
 // Predicted total visits after 30 days; -1 means "do not pick".
@@ -38,9 +63,7 @@ function predictTotal(g: Game): number {
   for (let i = d.length - 1; i >= 0 && d[i] > 0; i--) L++;
   const tail = L > 0 ? d.slice(d.length - L) : [0];
   const last = tail[tail.length - 1];
-  const level = tail.length >= 3
-    ? median3(tail[tail.length - 3], tail[tail.length - 2], last)
-    : last;
+  const level = tail.length >= 3 ? medianLast4(tail) : last;
   if (level <= 0) return -1;
   // Single-day jumps that decay are spikes, not growth: cap any jump.
   for (let i = 1; i < tail.length; i++) {
@@ -53,7 +76,7 @@ function predictTotal(g: Game): number {
     // A launch has no trend yet: assume flat growth, half weight.
     s = 0; mult = 0.5;
   } else {
-    s = 0.4 * sRec + 0.6 * sAll;
+    s = 0.1 * sRec + 0.9 * sAll;
     // Growth seen for only a few days is worth less than 2 weeks of it.
     s *= Math.min(1, L / 10);
     mult = 1;
@@ -64,8 +87,8 @@ function predictTotal(g: Game): number {
   const decay = last / Math.max(1, peak);
   const fav = g.favorites / Math.max(1, g.visits);
   const q = 1 + 3 * Math.max(0, fav - 0.05)
-    + 0.4 * Math.max(0, g.avg_session_min - 12) / 10;
-  const v = level * Math.exp(6 * s) * mult * decay * decay * q;
+    + 0.6 * Math.max(0, g.avg_session_min - 12) / 10;
+  const v = level * Math.exp(12 * s) * mult * decay * decay * q;
   return g.visits + v * 30;
 }
 
@@ -101,8 +124,8 @@ function main(): void {
   let ranked: string[] = [];
   if (wk >= 0.87) {
     const quiet = wk < 0.97, viral = wk >= 1.15;
-    const kmax = quiet ? 4 : viral ? 10 : 7;
-    const thr = quiet ? 70000 : viral ? 50000 : 65000;
+    const kmax = quiet ? 4 : viral ? 10 : 5;
+    const thr = quiet ? 105000 : viral ? 75000 : 97500;
     const scored: [number, string][] = [];
     for (const g of snap.games) {
       if (g.visits >= 25000) continue;
